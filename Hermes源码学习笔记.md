@@ -480,316 +480,122 @@ _cleanup_task_resources()
 
 ### `run_agent.py` 学习路线
 
-`run_agent.py` 不适合从第 1 行顺序读。它是一个大型 Agent Runtime 文件，应该按主题学习：
+`run_agent.py` 是 Hermes 里最值得系统学习的文件。它不是一个简单的“调用 LLM 的脚本”，而是一个完整的 Agent Runtime：负责装配模型、上下文、工具、回调、Hook、记忆、持久化、重试、fallback、中断和收尾。
 
-| 顺序 | 学习主题 | 重点方法 | 学习目的 |
+这一节的学习目标不是逐行背代码，而是形成一个可以迁移到自己业务项目里的 Agent 主运行框架。
+
+#### 渐进式阅读路线
+
+| 课次 | 学什么 | 关键源码 | 学习目标 |
 |---|---|---|---|
-| 1 | 生命周期总览 | `AIAgent.__init__()`、`run_conversation()`、`chat()` | 先知道 Agent 从创建到返回结果经历什么 |
-| 2 | 状态装配 | `__init__()`、`reset_session_state()`、`switch_model()` | 看模型、工具、回调、session、memory、fallback 如何装配 |
-| 3 | Prompt 与上下文 | `_build_system_prompt()`、`_format_tools_for_system_message()`、`_compress_context()` | 学如何把 persona、工具、memory、skills、上下文压缩组合进 Agent |
-| 4 | LLM 请求层 | `_get_transport()`、`_build_api_kwargs()`、`_interruptible_api_call()`、`_interruptible_streaming_api_call()` | 学多模型、多协议、流式响应、超时和中断 |
-| 5 | 模型输出处理 | `_build_assistant_message()`、`_extract_reasoning()`、`_should_treat_stop_as_truncated()` | 学如何处理 reasoning、截断、空响应、异常响应 |
-| 6 | 工具执行闭环 | `_execute_tool_calls()`、`_invoke_tool()`、`_execute_tool_calls_sequential()`、`_execute_tool_calls_concurrent()` | 学 function calling 如何变成真实工具执行 |
-| 7 | 会话与记忆 | `_persist_session()`、`_flush_messages_to_session_db()`、`_sync_external_memory_for_turn()` | 学对话持久化、记忆同步、长期上下文 |
-| 8 | 可靠性工程 | `_try_activate_fallback()`、`_recover_with_credential_pool()`、`_cleanup_dead_connections()`、`_try_recover_primary_transport()` | 学 retry、fallback、凭证刷新、连接恢复 |
-| 9 | 人机协作控制 | `interrupt()`、`clear_interrupt()`、`steer()`、`_drain_pending_steer()` | 学运行中打断、追加指令、用户接管 |
-| 10 | 可观测与收尾 | `_emit_status()`、`_touch_activity()`、`_save_session_log()`、`close()` | 学日志、状态、活动心跳、资源释放 |
+| 第一课 | Runtime 装配 | `AIAgent.__init__()` | 理解 Agent 运行前需要装配哪些能力：模型、工具、回调、session、memory、fallback |
+| 第二课 | 主循环 | `run_conversation()` | 理解一次用户任务如何经过 LLM 决策、工具调用、工具结果回填，直到最终回答 |
+| 第三课 | 生产脏情况 | `_install_safe_stdio()`、`_invoke_tool()`、`_persist_session()`、`_compress_context()`、`_try_activate_fallback()` 等 | 逐个理解生产环境里模型、工具、网络、上下文、会话可能出什么问题，以及 Hermes 怎么兜底 |
+| 第四课 | 业务迁移 | 从 Hermes 抽象出 `AgentRunner` 模板 | 把 Hermes 的工程思想迁移到客服、数据分析、运营自动化、知识库等业务 Agent |
 
-最值得借鉴的特殊处理：
+#### 这一节应该怎么学
 
-- `iteration_budget`：防止 Agent 和子 Agent 无限循环。
-- `effective_task_id`：隔离工具执行环境，尤其是终端、浏览器、子 Agent。
-- system prompt 缓存：保持 prompt prefix 稳定，提高缓存命中率。
-- memory/plugin context 注入 user message：不污染 system prompt，同时保留临时上下文。
-- preflight context compression：请求前主动压缩，避免直接被模型 API 拒绝。
-- tool call repair：修复错误工具名、坏 JSON、孤立 tool result。
-- sequential / concurrent tool execution：安全时并发，复杂或有副作用时顺序执行。
-- checkpoint before mutation：写文件、patch、危险 terminal 前先保存快照。
-- interrupt-aware backoff：retry 等待期间也能响应用户中断。
-- fallback chain：provider 失败时切换备用模型，而不是原地死等。
-- credential refresh：401 时尝试刷新 Codex / Nous / Copilot / Anthropic 凭证。
-- session persistence：每轮保存 messages、usage、cost，方便追踪和恢复。
-
-迁移到自己的项目时，不建议照搬这个大文件结构。更适合拆成：
+先看大结构，再看关键函数，不要被长函数吓住：
 
 ```text
-agent_runner.py        # 主生命周期
-llm_client.py          # 模型调用与 provider 适配
-tool_executor.py       # 工具校验、执行、结果包装
-context_manager.py     # prompt、memory、压缩
-session_store.py       # 会话持久化
-recovery_policy.py     # retry、fallback、错误分类
-lifecycle_hooks.py     # hook / callback
-safety_policy.py       # 权限、审批、危险操作拦截
+AIAgent.__init__()
+  -> 装配 Runtime 能力
+
+run_conversation()
+  -> 跑一次完整任务
+
+_execute_tool_calls() / _invoke_tool()
+  -> 把模型 tool call 变成真实工具执行
+
+_persist_session()
+  -> 任何退出路径都尽量保存轨迹
+
+_compress_context() / fallback / interrupt
+  -> 处理长任务中的生产脏情况
 ```
 
-### 第一课：`AIAgent.__init__()` 学习重点
+学习重点可以概括成四句话：
+
+1. `__init__()` 解决“Agent 运行前要准备什么”。
+2. `run_conversation()` 解决“Agent 如何一轮轮决策并完成任务”。
+3. 生产脏情况专题解决“真实业务里 Agent 怎么不崩、不乱调工具、不丢轨迹”。
+4. 迁移模板解决“我自己的项目应该怎么拆模块，而不是复制一个超大文件”。
+
+### 第一课：`AIAgent.__init__()` Runtime 装配
 
 `AIAgent.__init__()` 的本质是“装配一个可运行的 Agent Runtime”。它做的不是简单保存参数，而是把 Agent 运行所需的模型、工具、上下文、记忆、会话、容错和可观测能力全部组装起来。
 
-可以把初始化分成 10 个装配区：
+#### 初始化装配区
 
 | 区域 | 源码范围 | 做什么 | 值得学习的点 |
 |---|---|---|---|
-| 基础运行参数 | `833-980` | 保存 model、provider、platform、user/chat/thread、toolsets、callbacks 等 | Agent 初始化不只需要模型，还需要身份、入口、工具边界、回调 |
-| API mode 自动识别 | `975-1058` | 根据 provider/base_url/model 判断走 chat completions、Codex Responses、Anthropic Messages、Bedrock Converse | 多模型项目不要把协议写死，应该有协议路由层 |
-| 回调和中断状态 | `1068-1116` | 保存工具、思考流、状态、step callback，并初始化 interrupt、steer、子 Agent 状态 | 生产 Agent 必须支持运行中打断、追加指导、跨平台状态通知 |
-| 请求策略 | `1118-1183` | provider routing、工具过滤、max_tokens、reasoning、prompt caching、iteration budget、activity tracking | Agent 是长任务系统，需要预算、心跳、缓存、请求策略 |
-| 日志与流式状态 | `1184-1230` | 初始化日志、quiet mode、stream callback、session message override、图片 fallback cache | CLI/Gateway/TUI 不同入口需要不同输出策略 |
-| LLM client 构建 | `1231-1442` | 根据 api_mode 创建 Anthropic、Bedrock 或 OpenAI-compatible client | provider 接入要集中处理认证、headers、timeout、base_url |
-| fallback chain | `1444-1467` | 保存备用 provider/model 列表 | 业务 Agent 不能只依赖一个模型供应商 |
-| 工具面装配 | `1469-1498` | 读取工具定义，形成 `self.tools` 和 `self.valid_tool_names` | 工具 schema 和可用工具名要在初始化时明确 |
-| 会话与本地状态 | `1518-1581` | 生成 session_id、session log、SessionDB、TodoStore、checkpoint manager | 每个 Agent run 都要可追踪、可恢复 |
-| Memory / Context / Compression | `1583-1956` | 读取 memory config，初始化 MemoryManager，注入 memory tools，选择 context engine，初始化 compressor | 长上下文和长期记忆是 Agent 工程的核心基础设施 |
-| 成本与 runtime 快照 | `1958-2046` | token/cost 计数、Ollama context、compression feasibility、primary runtime snapshot | 为 usage 统计、模型切换、fallback 后恢复做准备 |
+| 基础运行参数 | `run_agent.py:833-980` | 保存 model、provider、platform、user/chat/thread、toolsets、callbacks 等 | Agent 初始化不只需要模型，还需要身份、入口、工具边界、回调 |
+| API mode 自动识别 | `run_agent.py:975-1058` | 根据 provider/base_url/model 判断走 chat completions、Codex Responses、Anthropic Messages、Bedrock Converse | 多模型项目不要把协议写死，应该有协议路由层 |
+| 回调和中断状态 | `run_agent.py:1068-1116` | 保存工具、思考流、状态、step callback，并初始化 interrupt、steer、子 Agent 状态 | 生产 Agent 必须支持运行中打断、追加指导、跨平台状态通知 |
+| 请求策略 | `run_agent.py:1118-1183` | provider routing、工具过滤、max_tokens、reasoning、prompt caching、iteration budget、activity tracking | Agent 是长任务系统，需要预算、心跳、缓存、请求策略 |
+| 日志与流式状态 | `run_agent.py:1184-1230` | 初始化日志、quiet mode、stream callback、session message override、图片 fallback cache | CLI/Gateway/TUI 不同入口需要不同输出策略 |
+| LLM client 构建 | `run_agent.py:1231-1442` | 根据 api_mode 创建 Anthropic、Bedrock 或 OpenAI-compatible client | provider 接入要集中处理认证、headers、timeout、base_url |
+| fallback chain | `run_agent.py:1444-1467` | 保存备用 provider/model 列表 | 业务 Agent 不能只依赖一个模型供应商 |
+| 工具面装配 | `run_agent.py:1469-1498` | 读取工具定义，形成 `self.tools` 和 `self.valid_tool_names` | 工具 schema 和可用工具名要在初始化时明确 |
+| 会话与本地状态 | `run_agent.py:1518-1581` | 生成 session_id、session log、SessionDB、TodoStore、checkpoint manager | 每个 Agent run 都要可追踪、可恢复 |
+| Memory / Context / Compression | `run_agent.py:1583-1956` | 读取 memory config，初始化 MemoryManager，选择 context engine，初始化 compressor | 长上下文和长期记忆是 Agent 工程的核心基础设施 |
+| 成本与 runtime 快照 | `run_agent.py:1958-2046` | token/cost 计数、Ollama context、compression feasibility、primary runtime snapshot | 为 usage 统计、模型切换、fallback 后恢复做准备 |
 
-#### 初始化阶段的关键设计
+#### 属性应该怎么分组理解
 
-1. `AIAgent` 是有身份的。
-
-它记录 `platform`、`user_id`、`chat_id`、`thread_id`、`gateway_session_key`。这说明 Hermes 的 Agent 不是只服务本地 CLI，而是能嵌入 Telegram、Discord、Slack、API Server 等多入口系统。
-
-业务迁移时也应该这样设计：客服 Agent 至少需要 `tenant_id`、`user_id`、`conversation_id`、`channel`，否则后期很难做权限、记忆隔离和审计。
-
-2. `api_mode` 是自动推断的。
-
-Hermes 支持多种模型协议：
-
-- `chat_completions`
-- `codex_responses`
-- `anthropic_messages`
-- `bedrock_converse`
-
-它会根据 provider、base_url、model 自动判断，而不是在主循环里到处写 if-else。这个思路值得迁移：业务项目最好有 `LLMTransport` / `ModelAdapter` 抽象。
-
-3. 回调是跨入口适配层。
-
-`tool_progress_callback`、`tool_start_callback`、`tool_complete_callback`、`thinking_callback`、`step_callback`、`stream_delta_callback`、`status_callback` 这些参数，让同一个 Agent Runtime 可以服务 CLI、TUI、Gateway、API。
-
-这对业务项目很重要：Agent 核心不应该直接依赖 WebSocket、HTTP Response、飞书消息或终端输出，而应该通过 callback / event 适配出去。
-
-#### `run_agent.py` 里的属性分组
-
-`AIAgent` 的属性很多，不建议逐个死记。更好的方式是按“Agent 运行时需要哪些能力”来分组看：
+`AIAgent` 的属性很多，不建议逐个死记。更好的方式是按“Agent 运行时能力”分组：
 
 | 属性类别 | 代表属性 | 负责什么 | 业务项目迁移理解 |
 |---|---|---|---|
-| 模型与协议 | `model`、`provider`、`base_url`、`api_mode`、`client`、`_transport_cache` | 决定调用哪个模型、走哪种 API 协议 | 相当于后端里的第三方服务客户端和协议适配层 |
-| 任务与循环控制 | `max_iterations`、`iteration_budget`、`tool_delay`、`_api_call_count`、`_current_task_id` | 控制一次任务最多跑多少轮、工具调用节奏和当前任务 ID | 防止 Agent 无限循环，方便做任务追踪 |
-| 用户与会话身份 | `session_id`、`platform`、`_user_id`、`_chat_id`、`_thread_id`、`_gateway_session_key` | 标识这次 Agent 运行属于哪个用户、会话、渠道 | 客服、企业内部 Agent 必须做身份隔离和审计 |
-| 工具系统 | `tools`、`valid_tool_names`、`enabled_toolsets`、`disabled_toolsets`、`_current_tool`、`_executing_tools` | 保存模型可见工具 schema、工具白名单、工具执行状态 | 工具层要可注册、可限制、可观测 |
-| 记忆与上下文 | `_memory_store`、`_memory_manager`、`_memory_enabled`、`context_compressor`、`compression_enabled` | 管理长期记忆、用户画像、上下文压缩 | 业务 Agent 不只是一次请求响应，还要有上下文连续性 |
-| 输出与事件回调 | `tool_progress_callback`、`status_callback`、`stream_delta_callback`、`thinking_callback`、`reasoning_callback` | 把 Agent 内部事件通知给 CLI、TUI、Gateway、API | Agent 核心不绑定具体 UI，外部入口自己决定怎么展示 |
-| 可靠性与 fallback | `_fallback_chain`、`_fallback_index`、`_fallback_activated`、`_credential_pool` | 模型失败、额度问题、供应商异常时切备用模型或凭证 | 生产系统需要降级和恢复，不应只依赖一个模型 |
-| 中断与人工介入 | `_interrupt_requested`、`_interrupt_message`、`_pending_steer`、`_active_children` | 支持用户中断、追加指令、子 Agent 管理 | 长任务 Agent 必须能停、能改方向、能管并发子任务 |
-| 日志与成本统计 | `session_log_file`、`session_tokens_*`、`total_*_cost`、`_session_messages` | 记录会话轨迹、token、成本和调试日志 | 用于审计、复盘、计费、问题定位 |
+| 模型与协议 | `model`、`provider`、`base_url`、`api_mode`、`client` | 决定调用哪个模型、走哪种 API 协议 | 第三方 LLM 服务客户端和协议适配层 |
+| 任务与循环控制 | `max_iterations`、`iteration_budget`、`tool_delay`、`_api_call_count` | 控制一次任务最多跑多少轮、工具调用节奏 | 防止 Agent 无限循环，方便任务追踪 |
+| 用户与会话身份 | `session_id`、`platform`、`_user_id`、`_chat_id`、`_thread_id` | 标识这次运行属于哪个用户、会话、渠道 | 客服、企业内部 Agent 必须做身份隔离和审计 |
+| 工具系统 | `tools`、`valid_tool_names`、`enabled_toolsets`、`_current_tool` | 保存工具 schema、工具白名单、工具执行状态 | 工具层要可注册、可限制、可观测 |
+| 记忆与上下文 | `_memory_store`、`_memory_manager`、`context_compressor` | 管理长期记忆、用户画像、上下文压缩 | 业务 Agent 不只是一次请求响应，还要有上下文连续性 |
+| 输出与事件 | `tool_progress_callback`、`status_callback`、`stream_delta_callback` | 把 Agent 内部事件通知给 CLI、TUI、Gateway、API | Agent 核心不绑定具体 UI，外部入口自己决定怎么展示 |
+| 可靠性 | `_fallback_chain`、`_credential_pool` | 模型失败、额度问题、供应商异常时切备用模型或凭证 | 生产系统需要降级和恢复 |
+| 人工介入 | `_interrupt_requested`、`_pending_steer`、`_active_children` | 支持用户中断、追加指令、子 Agent 管理 | 长任务 Agent 必须能停、能改方向、能管并发子任务 |
+| 日志与成本 | `session_log_file`、`session_tokens_*`、`total_*_cost` | 记录轨迹、token、成本和调试日志 | 用于审计、复盘、计费、问题定位 |
 
-一句话理解：`AIAgent` 不是一个“调用 LLM 的函数”，而是一个“Agent Runtime”。它同时管理模型、工具、记忆、状态、事件、日志、容错和会话。
+一句话理解：`AIAgent` 不是一个“调用 LLM 的函数”，而是一个“Agent Runtime”。
 
-#### 什么是 callback 回调
+#### callback、hook、生命周期的关系
 
-回调可以这样理解：
+这三个概念容易混：
 
-> 你把一个函数交给 Agent。Agent 运行到某个时刻时，回过头调用你给它的这个函数。
+| 概念 | 白话解释 | 谁注册 | 主要用途 | 是否通常改变主流程 |
+|---|---|---|---|---|
+| lifecycle event | Agent 运行到某个阶段 | 系统定义 | 表达阶段，比如任务开始、LLM 前、工具前、任务结束 | 本身不改变 |
+| callback | Agent 到某个阶段时通知外部 | CLI/TUI/API 创建 Agent 时传入 | 展示进度、流式输出、询问用户、审计记录 | 通常不改变，偏通知 |
+| hook | 系统在固定阶段开放扩展插槽 | 插件或业务策略注册 | 注入上下文、拦截工具、审计、安全策略 | 可以改变或拦截 |
 
-最小例子：
-
-```python
-def on_status(kind, text):
-    print(f"[{kind}] {text}")
-
-agent = AIAgent(
-    model="xxx",
-    status_callback=on_status,
-)
-
-# Agent 内部某处会调用：
-# self.status_callback("lifecycle", "正在调用模型")
-```
-
-这和普通函数调用的区别是：不是你主动每一步都去问 Agent 状态，而是 Agent 在关键事件发生时主动通知你。
-
-为什么 Hermes 大量使用 callback？因为 `run_agent.py` 是核心运行时，它不应该知道外面是命令行、网页、TUI、Telegram 还是 API Server。它只负责发出事件，外层决定怎么展示。
-
-| 回调属性 | 触发时机 | 回调大概收到什么 | 用来做什么 |
-|---|---|---|---|
-| `status_callback` | 生命周期状态或警告发生时 | `kind`, `text`，例如 `"lifecycle"`、`"warn"` | 给前端/终端显示“正在重试”“记忆写入失败但任务继续”等状态 |
-| `stream_delta_callback` | 模型流式输出可见文本时 | 一小段文本 delta | 像 ChatGPT 一样边生成边显示 |
-| `thinking_callback` | 模型还在思考、等待或准备时 | 状态文本 | 让 UI 显示“正在思考/正在处理”，避免用户以为卡死 |
-| `reasoning_callback` | 模型输出 reasoning delta 时 | reasoning 文本片段 | 给支持 reasoning 展示的界面单独显示思考内容 |
-| `tool_gen_callback` | 模型开始生成某个工具调用参数时 | `tool_name` | 工具参数很长时，提前显示“正在准备调用 write_file” |
-| `tool_progress_callback` | 工具开始、完成、子 Agent 工具进度等 | `event_type`, `name`, `preview`, `args`, `duration`, `is_error` | 粗粒度工具进度，适合前端事件流和任务进度条 |
-| `tool_start_callback` | 某个 tool call 真正开始执行时 | `tool_call_id`, `name`, `args` | 精确记录工具调用开始，适合审计和 UI 展开详情 |
-| `tool_complete_callback` | 某个 tool call 执行完成时 | `tool_call_id`, `name`, `args`, `result` | 精确记录工具结果，适合审计、diff 展示、日志 |
-| `interim_assistant_callback` | 中间轮次出现可展示的 assistant 文本时 | `content`, `already_streamed` | 多轮工具调用中，先展示阶段性说明 |
-| `clarify_callback` | Agent 需要向用户澄清时 | `question`, `choices` | 工具或 Agent 信息不足时，阻塞等待用户选择/输入 |
-| `step_callback` | Agent 主循环每一轮开始附近 | 当前轮次、上一轮工具 | 展示“第几轮执行”、做调试或自动化观察 |
-
-#### 三个你提到的回调
-
-| 回调 | 白话解释 | 在业务里的典型用途 |
-|---|---|---|
-| `tool_progress_callback` | “工具进度广播”。工具开始、完成、子 Agent 工具事件，都可以通过它告诉外层 | 客服 Agent 显示“正在查询订单”；数据分析 Agent 显示“正在执行 SQL”；运营 Agent 显示“正在生成活动名单” |
-| `status_callback` | “Agent 状态广播”。用于生命周期消息和警告 | 显示“模型失败，切换备用模型”“记忆同步失败但不影响本次回答” |
-| `stream_delta_callback` | “答案流式输出”。模型每生成一小段可见文本，就通知外层 | Web 前端/SSE/WebSocket/CLI 实现打字机效果 |
-
-#### 回调在 Hermes 里的接线方式
-
-```text
-外层入口
-  CLI / TUI / Gateway / API
-      |
-      | 创建 AIAgent 时传入 callback 函数
-      v
-AIAgent.__init__()
-  self.status_callback = status_callback
-  self.stream_delta_callback = stream_delta_callback
-  self.tool_progress_callback = tool_progress_callback
-      |
-      | Agent 运行中触发事件
-      v
-run_conversation / _execute_tool_calls / streaming API
-      |
-      | 调用 self.xxx_callback(...)
-      v
-外层入口收到事件
-  CLI 打印
-  TUI 发 WebSocket/SSE 事件
-  API Server 推送 JSON event
-```
-
-关键源码位置：
-
-| 源码 | 作用 |
-|---|---|
-| `hermes-agent/run_agent.py:861-871` | `AIAgent.__init__()` 接收 callback 参数 |
-| `hermes-agent/run_agent.py:1068-1079` | 把 callback 保存到 `self.xxx_callback` |
-| `hermes-agent/run_agent.py:2358-2378` | `_emit_status()` / `_emit_warning()` 触发 `status_callback` |
-| `hermes-agent/run_agent.py:5941-5959` | `_fire_stream_delta()` 触发 `stream_delta_callback` |
-| `hermes-agent/run_agent.py:5970-5983` | `_fire_tool_gen_started()` 触发 `tool_gen_callback` |
-| `hermes-agent/run_agent.py:8414-8425` | 并发工具开始时触发 `tool_progress_callback` 和 `tool_start_callback` |
-| `hermes-agent/run_agent.py:8571-8603` | 并发工具完成时触发 `tool_progress_callback` 和 `tool_complete_callback` |
-| `hermes-agent/cli.py:3370-3390` | CLI 创建 Agent 时把 callback 接到终端显示函数 |
-| `hermes-agent/tui_gateway/server.py:1147-1166` | TUI/Gateway 把 callback 转成前端事件 |
-
-#### 为什么这个设计值得学
-
-普通后端服务经常是：
-
-```text
-收到请求 -> 查数据库/调服务 -> 返回结果
-```
-
-但 Agent 任务经常是：
-
-```text
-收到任务 -> 模型思考 -> 生成工具参数 -> 调工具 -> 工具耗时很久 -> 失败重试 -> 再问模型 -> 再调工具 -> 最终回答
-```
-
-这中间如果没有 callback / event 机制，用户只能看到“请求一直没返回”。生产体验会很差，也很难审计 Agent 到底干了什么。
-
-所以 Hermes 的设计价值是：把 Agent 核心运行和 UI/平台展示解耦。核心只发事件，外层自己决定打印、推送、记录、审计、展示进度条还是写日志。
-
-迁移到自己的业务项目时，可以先实现一个最小事件接口：
-
-```python
-class AgentCallbacks:
-    def on_status(self, kind: str, text: str): ...
-    def on_stream_delta(self, text: str): ...
-    def on_tool_start(self, tool_call_id: str, name: str, args: dict): ...
-    def on_tool_complete(self, tool_call_id: str, name: str, result: str): ...
-```
-
-早期可以只是打印日志；等接 Web 前端时，把它换成 WebSocket/SSE 推送；等做企业审计时，把同样的事件写入数据库。
-
-#### callback 和 hook 是不是一个东西
-
-它们很像，但在工程语义上不完全一样。
-
-| 概念 | 白话解释 | 谁注册 | 谁触发 | 主要用途 | 是否通常改变主流程 |
-|---|---|---|---|---|---|
-| callback | “我把函数交给你，事情发生时你通知我” | 创建 `AIAgent` 的外层入口，例如 CLI/TUI/API | `AIAgent` 运行过程中直接调用 `self.xxx_callback(...)` | 显示进度、流式输出、询问用户、审计记录 | 通常不改变，偏通知 |
-| hook | “系统在固定生命周期点开放一个插槽，插件可以插进来做事” | 插件系统 / 业务扩展模块 | `invoke_hook("hook_name", ...)` 统一触发 | 注入上下文、拦截工具、初始化会话、审计、安全策略 | 可以改变或拦截，比如 block 工具调用 |
-| lifecycle event | “生命周期阶段发生了某个事件” | 系统定义 | callback 或 hook 都可以承载 | 表达 Agent 正在进入哪个阶段 | 本身只是事件名 |
-
-所以关系是：
+关系是：
 
 ```text
 生命周期阶段
-  ├─ 可以触发 callback：通知 UI / 平台 / 用户
-  └─ 可以触发 hook：给插件 / 业务策略 / 安全模块扩展
+  ├─ 触发 callback：通知 UI / 平台 / 用户
+  └─ 触发 hook：让插件 / 安全策略 / 业务模块参与或拦截
 ```
 
-可以用做饭类比：
-
-- 生命周期：备菜、下锅、翻炒、出锅。
-- callback：厨师每到一步告诉你“正在下锅”“快好了”。
-- hook：厨房规则允许在“下锅前”检查食材是否过期，在“出锅后”自动拍照留档。
-
-对应到 Agent：
-
-- 生命周期：开始会话、构建上下文、调用 LLM、解析模型输出、调用工具、处理工具结果、继续循环、结束任务。
-- callback：把“正在调用工具”“模型输出了一段文本”“任务状态变化”告诉外部界面。
-- hook：在“调用 LLM 前”注入记忆，在“调用工具前”做安全检查，在“API 请求后”记录审计数据。
-
-#### Hermes 里 callback 和 hook 的实际分工
-
-Hermes 不是只有 callback，它也有明确的插件 Hook 系统。
+Hermes 里的分工：
 
 | 生命周期点 | Hermes 实现 | 类型 | 作用 |
 |---|---|---|---|
-| 新 session 创建 | `invoke_hook("on_session_start", ...)` | plugin hook | 插件初始化 session 级状态，例如预热 memory |
-| LLM 调用前 | `invoke_hook("pre_llm_call", ...)` | plugin hook | 插件返回上下文，注入当前 user message |
-| API 请求前 | `invoke_hook("pre_api_request", ...)` | plugin hook | 记录请求元数据、审计、指标 |
-| API 请求后 | `invoke_hook("post_api_request", ...)` | plugin hook | 记录耗时、usage、finish_reason、工具调用数量 |
-| 工具调用前 | `get_pre_tool_call_block_message()` -> `pre_tool_call` | plugin hook | 安全策略、权限控制、审批拦截，可返回 block |
+| 新 session 创建 | `invoke_hook("on_session_start", ...)` | hook | 插件初始化 session 级状态 |
+| LLM 调用前 | `invoke_hook("pre_llm_call", ...)` | hook | 插件返回上下文，注入当前 user message |
+| API 请求前 | `invoke_hook("pre_api_request", ...)` | hook | 记录请求元数据、审计、指标 |
+| API 请求后 | `invoke_hook("post_api_request", ...)` | hook | 记录耗时、usage、finish_reason、工具数量 |
+| 工具调用前 | `get_pre_tool_call_block_message()` -> `pre_tool_call` | hook | 安全策略、权限控制、审批拦截，可返回 block |
 | 每轮 Agent 循环 | `step_callback(api_call_count, prev_tools)` | callback | 给 Gateway/UI 发 agent step 事件 |
 | 状态变化 | `status_callback("lifecycle"/"warn", text)` | callback | 给用户展示状态或警告 |
 | 流式文本 | `stream_delta_callback(text)` | callback | 前端/终端逐段显示模型回答 |
 | 工具开始/结束 | `tool_progress_callback`、`tool_start_callback`、`tool_complete_callback` | callback | 展示工具进度，记录工具调用明细 |
 
-关键区别：
-
-- `status_callback`、`stream_delta_callback`、`tool_progress_callback` 是 `AIAgent` 构造参数，偏“外部入口接收事件”。
-- `pre_llm_call`、`pre_api_request`、`post_api_request`、`pre_tool_call` 是插件 Hook，偏“在生命周期点扩展或干预系统”。
-- `pre_tool_call` 比普通 callback 更强，因为它可以返回 `{"action": "block", "message": "..."}` 来阻止工具执行。
-
-源码位置：
-
-| 源码 | 作用 |
-|---|---|
-| `hermes-agent/hermes_cli/plugins.py:954` | `PluginManager.invoke_hook()`：统一触发插件 Hook |
-| `hermes-agent/hermes_cli/plugins.py:1062` | 模块级 `invoke_hook()` 入口 |
-| `hermes-agent/hermes_cli/plugins.py:1071` | `get_pre_tool_call_block_message()`：检查 `pre_tool_call` 是否要阻止工具 |
-| `hermes-agent/run_agent.py:9385` | 新 session 时触发 `on_session_start` |
-| `hermes-agent/run_agent.py:9477` | LLM 调用前触发 `pre_llm_call` |
-| `hermes-agent/run_agent.py:9924` | API 请求前触发 `pre_api_request` |
-| `hermes-agent/run_agent.py:11615` | API 请求后触发 `post_api_request` |
-| `hermes-agent/run_agent.py:8238` | `_invoke_tool()` 里工具执行前检查 `pre_tool_call` |
-
-#### 用业务项目怎么理解
-
-如果你做客服 Agent：
-
-- `stream_delta_callback`：把模型回答实时推给前端聊天窗口。
-- `tool_progress_callback`：告诉用户“正在查询订单”“正在查询物流”。
-- `status_callback`：告诉用户“系统繁忙，正在重试”。
-- `pre_llm_call hook`：把用户历史订单、会员等级、最近投诉记录注入上下文。
-- `pre_tool_call hook`：检查 Agent 是否有权限退款；没有权限就 block。
-- `post_api_request hook`：记录本次模型调用耗时和 token 成本。
-
-这时候 callback 和 hook 的区别就很清楚：
-
-```text
-callback：让外部知道 Agent 正在干什么。
-hook：让外部有机会参与、增强或拦截 Agent 正在干什么。
-```
-
 ### 第二课：`run_conversation()` 主循环
 
-`run_conversation()` 是 Hermes Agent 真正“活起来”的地方。`__init__()` 负责把模型、工具、记忆、回调、fallback 等零件装好；`run_conversation()` 负责把这些零件按一次用户任务串起来运行。
+`run_conversation()` 是 Hermes Agent 真正“活起来”的地方。`__init__()` 负责把零件装好，`run_conversation()` 负责把这些零件按一次用户任务串起来运行。
 
-#### 函数签名
+#### 函数签名和返回值
 
 ```python
 def run_conversation(
@@ -857,9 +663,7 @@ run_conversation(user_message)
   13. 返回 result dict
 ```
 
-#### 主循环的核心结构
-
-最核心的结构可以抽象成：
+#### 主循环核心伪代码
 
 ```python
 while not done and budget_remaining:
@@ -878,152 +682,7 @@ while not done and budget_remaining:
     break
 ```
 
-Hermes 的代码很长，是因为它把生产系统里会遇到的各种脏情况都包进去了：模型返回空、工具名幻觉、JSON 参数坏掉、上下文太长、流断开、429 限流、401 凭证过期、provider 返回 malformed response、用户中断、fallback 切换、记忆同步等。
-
-#### 生产脏情况处理表
-
-这张表是 `run_conversation()` 里真正值得反复看的实践财富。Demo 级 Agent 通常只实现“模型返回工具调用 -> 执行工具 -> 再问模型”，但生产级 Agent 的难点在于下面这些不稳定因素。
-
-| 脏情况 | 现实表现 | Hermes 的处理方式 | 关键源码区域 | 业务项目迁移建议 |
-|---|---|---|---|---|
-| 用户输入含非法字符 | 从 Word、网页、IM 复制内容时带有 surrogate，JSON 序列化或 SDK 请求崩溃 | `_sanitize_surrogates()` 清理 `user_message` 和 `persist_user_message` | `run_agent.py:9220-9255` | 所有用户输入入 Agent 前先做编码清洗，尤其是企业 IM 和富文本来源 |
-| 历史里泄漏 memory context | 上一轮注入的 `<memory-context>` 被保存，下一轮又作为用户文本出现 | `sanitize_context()` 从用户输入和持久化文本里剥离泄漏上下文 | `run_agent.py:9235-9255` | 临时上下文和真实用户文本必须隔离，入库前清理内部标签 |
-| 上一轮 fallback 污染下一轮 | 某次失败切到备用模型后，下一轮还留在备用模型 | 开始时 `_restore_primary_runtime()` 恢复 primary runtime | `run_agent.py:9218-9230` | fallback 应该是“本轮恢复策略”，下一轮默认回主模型，除非配置明确变更 |
-| 死 TCP 连接 | provider 断流或网络异常后，下次请求卡在旧连接上 | `_cleanup_dead_connections()` 预清理僵尸连接，并用 `status_callback` 提示 | `run_agent.py:9275-9290` | 长连接客户端要有健康检查，不要盲目信任 SDK 连接池 |
-| 会话历史过长 | 还没调用模型就可能超过上下文窗口 | 进入主循环前估算 token，提前 `_compress_context()` | `run_agent.py:9418-9470` | 不要等 API 报 413/400 才压缩，长会话进入模型前先做 preflight |
-| 插件上下文污染 system prompt | Memory / plugin 动态内容改变 system prompt，破坏 prompt cache | `pre_llm_call` 的上下文只注入当前 user message，不改 system prompt | `run_agent.py:9477-9511` | system prompt 保持稳定，动态业务上下文放 user/context block |
-| 用户运行中打断 | 用户发送 `/stop` 或新消息，Agent 还在 API/backoff/tool 执行 | 主循环、retry sleep、工具并发等待都检查 `_interrupt_requested` | `run_agent.py:9520-9560`、`10060-11550` | 长任务必须可中断，sleep/backoff 也要分片检查中断 |
-| Agent 无限循环 | 模型反复调用工具或无法完成 | `max_iterations` + `IterationBudget` 控制总轮次，耗尽后请求模型总结 | `run_agent.py:9520-9600`、`12440-12480` | 所有 Agent 主循环都要有硬预算，不能只靠模型自觉停止 |
-| 工具调用参数损坏 | 历史里的 tool_call arguments 被截断或不是合法 JSON | 请求前 `_sanitize_tool_call_arguments()`，工具前 JSON 校验和修复 | `run_agent.py:9640-9660`、`11720-12020` | 工具参数必须走结构化校验，坏参数不能直接执行 |
-| API 消息格式被污染 | 历史中有 provider 私有字段、orphan tool result、未知字段 | 构建 `api_messages` 时移除内部字段、修复 tool/result 配对 | `run_agent.py:9640-9820` | 内部消息模型和发给 LLM 的 API 消息模型要分离 |
-| 严格 provider 拒绝未知字段 | Mistral、Fireworks 等对多余字段敏感 | `_sanitize_tool_calls_for_strict_api()`、移除 `finish_reason`、内部 marker | `run_agent.py:9660-9750` | 不同 provider 要有 adapter/sanitizer，不要一套消息结构硬发所有模型 |
-| API 返回 malformed response | response 为空、没有 choices、content 结构异常 | validate response，失败后 retry，优先尝试 fallback | `run_agent.py:10060-10220` | LLM 响应必须校验结构，不能假设 SDK 返回一定合法 |
-| 模型输出被截断 | `finish_reason=length`，文本或 tool call 参数只生成一半 | 文本截断时请求 continuation；工具参数截断时拒绝执行 | `run_agent.py:10220-10580` | 截断的工具调用绝不能执行，宁愿重试或返回 partial |
-| reasoning 用完输出预算 | 模型把 token 都花在 thinking 上，没有可见回答 | 检测 thinking exhausted，给用户明确修复建议 | `run_agent.py:10280-10340` | reasoning 模型要监控“有思考无答案”，必要时降 reasoning effort |
-| 429 限流或余额问题 | provider rate limit、billing/quota 错误 | 错误分类、credential pool、Nous rate guard、fallback、Retry-After backoff | `run_agent.py:10900-11550` | 区分限流、余额、上游容量，不要无脑重试烧额度 |
-| 401 凭证过期 | Codex / Anthropic / Nous / Copilot token 失效 | 针对不同 provider 尝试刷新凭证，失败给出诊断 | `run_agent.py:10620-10880` | provider auth 恢复要分类型处理，错误信息要能指导运营排障 |
-| 413 或 context overflow | 请求体太大、上下文超窗、max_tokens 设置过大 | 错误分类后压缩上下文、降低 context tier 或临时降低 max output tokens | `run_agent.py:11100-11350` | 上下文错误不等于“模型坏了”，要区分输入太长和输出 cap 太大 |
-| 非重试型客户端错误 | 参数错误、权限错误、4xx 明确失败 | 先尝试 fallback，仍失败则停止并避免污染超大失败会话 | `run_agent.py:11350-11430` | 不可恢复错误要尽快失败，避免把失败输入继续写大历史 |
-| 流式连接中断 | SSE 连接掉线、代理断流、大工具调用生成中断 | 优先 streaming 做健康检查；已流式给用户的内容可作为 partial recovery | `run_agent.py:9950-10020`、`12080-12120` | 流式输出要记录已交付内容，断流时可以恢复可见结果 |
-| 模型幻觉工具名 | 模型调用不存在的工具 | 尝试 `_repair_tool_call()`，仍无效则把可用工具列表作为 tool error 反馈给模型 | `run_agent.py:11720-11780` | 工具注册表必须提供白名单和纠错提示，模型不能越权造工具 |
-| 工具 JSON 参数坏掉 | 工具参数不是合法 JSON，或空字符串、类型错误 | 空参数转 `{}`，坏 JSON 最多重试；失败后注入工具错误让模型自修 | `run_agent.py:11780-11950` | 工具参数校验失败时优先让模型自修，而不是直接崩掉会话 |
-| 重复或过量子 Agent 调用 | 模型重复 delegate，或一次派发过多子任务 | `_cap_delegate_task_calls()`、`_deduplicate_tool_calls()` | `run_agent.py:11950-12020` | 多 Agent 派发要有限流、去重和最大并发策略 |
-| 工具后模型空响应 | 工具执行完后模型没有继续总结或下一步 | 追加 nudge user message，让模型处理工具结果继续 | `run_agent.py:12150-12210` | 工具结果之后要有“模型沉默恢复”机制 |
-| housekeeping 工具后的空响应 | 模型已经回答，同时顺手写 memory/todo，下一轮空了 | 使用上一轮 content 作为最终回答 | `run_agent.py:12120-12150` | 区分“业务工具”和“收尾工具”，不要为了 memory 写入多跑一轮 |
-| reasoning-only 响应 | 只有 reasoning 字段，没有可见文本 | append thinking prefill，继续一轮让模型产出文本 | `run_agent.py:12210-12260` | reasoning 模型要把“思考”和“可见回答”分开处理 |
-| 多次空响应 | 模型连续没有可见输出 | 最多重试，之后尝试 fallback，仍失败返回 `(empty)` 并记录原因 | `run_agent.py:12260-12350` | 空响应是常见模型退化信号，应有重试和 fallback |
-| 中途结束但最后一条是 tool | 用户感觉 Agent “突然停了” | 结束时记录 `_turn_exit_reason`，如果最后是 tool result 打 warning | `run_agent.py:12480-12560` | Agent 每次退出都要记录原因，方便排查“卡住/停住” |
-| 记忆同步失败 | 外部 memory provider 写入或 prefetch 失败 | 多数 memory 操作 fail-open，不阻断主任务 | `run_agent.py:9520-9550`、`12620-12660` | 记忆系统是增强能力，不应轻易拖垮主业务链路 |
-| 插件 Hook 失败 | 插件异常可能破坏主循环 | 每个 `invoke_hook` 外层 try/except，记录 warning 后继续 | 多处 hook 调用 | 插件扩展点必须隔离异常，不能让插件炸掉核心 Agent |
-
-这张表可以作为你以后设计业务 Agent 的“生产脏情况 checklist”。早期业务项目不需要全部实现，但至少要优先覆盖：工具白名单、JSON 参数校验、最大轮次、中断、上下文压缩、API retry/fallback、工具前安全拦截、退出原因日志。
-
-#### 输入输出边界防御补充
-
-`run_conversation()` 一开始做的 `_install_safe_stdio()`、`_sanitize_surrogates()`、`sanitize_context()`，本质上都是“边界防御”：在 Agent 真正开始调用模型和工具前，先把容易炸主流程的输入输出问题处理掉。
-
-| 防御点 | 源码 | 解决的问题 | 怎么处理 |
-|---|---|---|---|
-| 安全 stdio | `run_agent.py::_install_safe_stdio()`、`_SafeWriter` | `print()` / `stderr.write()` 在 daemon、Docker、systemd、断开的管道中抛 `OSError` 或 `ValueError`，导致 Agent 崩溃 | 用 `_SafeWriter` 包一层 `sys.stdout` / `sys.stderr`，`write()` 和 `flush()` 捕获异常，输出失败不影响 Agent 主流程 |
-| surrogate 清理 | `run_agent.py::_sanitize_surrogates()` | 用户复制的富文本或模型 reasoning 中可能出现 UTF-8 不合法的 surrogate code point，导致 `json.dumps()` 或 SDK 请求失败 | 用正则 `[\ud800-\udfff]` 找到 surrogate，替换成 `\ufffd` replacement character |
-| messages surrogate 清理 | `run_agent.py::_sanitize_messages_surrogates()` | surrogate 不只在用户正文，也可能藏在 tool call arguments、reasoning、metadata 等嵌套字段 | 遍历 messages、content、tool_calls、function.arguments、额外嵌套字段，原地替换 |
-| memory context 清理 | `agent/memory_manager.py::sanitize_context()` | 临时注入的 `<memory-context>` 或系统说明被保存进历史，下一轮又作为用户输入污染模型 | 用正则删除完整 memory-context block、system note、残留 fence tag |
-
-##### 什么是安全 stdio
-
-`stdio` 指标准输入输出流，主要是：
-
-- `sys.stdout`：普通输出，例如 `print()`
-- `sys.stderr`：错误输出，例如异常日志
-
-“安全 stdio”不是 Python 标准库里的概念，而是 Hermes 自己做的一层保护。源码里 `_install_safe_stdio()` 会把 `sys.stdout` 和 `sys.stderr` 替换成 `_SafeWriter`：
-
-```python
-def _install_safe_stdio() -> None:
-    for stream_name in ("stdout", "stderr"):
-        stream = getattr(sys, stream_name, None)
-        if stream is not None and not isinstance(stream, _SafeWriter):
-            setattr(sys, stream_name, _SafeWriter(stream))
-```
-
-`_SafeWriter.write()` 的核心逻辑：
-
-```python
-def write(self, data):
-    try:
-        return self._inner.write(data)
-    except (OSError, ValueError):
-        return len(data) if isinstance(data, str) else 0
-```
-
-也就是说：正常时和原来的 stdout/stderr 一样；如果输出管道坏了，就吞掉异常，不让 Agent 因为“打印失败”而崩溃。
-
-这在 Agent 项目里很重要，因为 Agent 的主流程可能在 exception handler、并发子 Agent、后台任务、systemd 服务里打印日志。如果这时候 stdout 已关闭，普通 `print()` 也可能变成致命错误。
-
-##### 什么是 surrogate 清理
-
-surrogate 是 Unicode 里的特殊码位范围：`\ud800-\udfff`。它们本来用于 UTF-16 内部编码，单独出现时不是合法 UTF-8 文本。
-
-现实来源包括：
-
-- 从 Word / Google Docs / 网页复制粘贴
-- 某些 IM 富文本
-- 某些模型或 provider 返回异常 reasoning 字段
-- 历史消息中保存了坏字符
-
-Hermes 的处理很直接：
-
-```python
-_SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
-
-def _sanitize_surrogates(text: str) -> str:
-    if _SURROGATE_RE.search(text):
-        return _SURROGATE_RE.sub('\ufffd', text)
-    return text
-```
-
-`\ufffd` 是 replacement character，显示出来通常是 `�`。这表示“这里原来有个非法字符，我把它替换掉了”。这样比直接删除更可追踪，也能避免 JSON / SDK 崩溃。
-
-##### 什么是泄漏的 memory context
-
-Hermes 会把外部记忆临时包成这样的块注入给模型：
-
-```text
-<memory-context>
-[System note: The following is recalled memory context, NOT new user input...]
-
-...
-</memory-context>
-```
-
-这个 block 的设计是为了告诉模型：“这是召回的背景记忆，不是用户刚刚说的话。”
-
-问题是：如果某些 memory provider、历史保存、网关续聊逻辑把这段临时上下文保存进了会话历史，下一轮它可能重新出现在 `user_message` 里。模型就可能把旧记忆当成用户新输入，造成上下文污染。
-
-所以 `run_conversation()` 开始时会调用：
-
-```python
-user_message = sanitize_context(user_message)
-persist_user_message = sanitize_context(persist_user_message)
-```
-
-`sanitize_context()` 在 `agent/memory_manager.py`：
-
-```python
-def sanitize_context(text: str) -> str:
-    text = _INTERNAL_CONTEXT_RE.sub('', text)
-    text = _INTERNAL_NOTE_RE.sub('', text)
-    text = _FENCE_TAG_RE.sub('', text)
-    return text
-```
-
-它会清理三类东西：
-
-- 完整的 `<memory-context>...</memory-context>` block
-- 内部 system note
-- 残留的 `<memory-context>` / `</memory-context>` 标签
-
-业务迁移时，这个思路非常重要：所有“临时注入给模型看的上下文”都应该有明确边界，而且在入库、恢复历史、再次进入 Agent 前要能被清理掉。
+Hermes 的代码很长，不是因为主逻辑复杂，而是因为它把生产系统里会遇到的各种脏情况都包进去了：模型返回空、工具名幻觉、JSON 参数坏掉、上下文太长、流断开、429 限流、401 凭证过期、provider 返回 malformed response、用户中断、fallback 切换、记忆同步等。
 
 #### 每个阶段的重点
 
@@ -1032,7 +691,7 @@ def sanitize_context(text: str) -> str:
 | 输入清理 | `run_agent.py:9220-9255` | 安装安全 stdio、恢复 primary runtime、清理 surrogate 和泄漏的 memory context | 不信任外部输入，包括用户复制来的奇怪字符和历史污染 |
 | 本轮状态初始化 | `run_agent.py:9256-9295` | 设置 `task_id`、重置 retry 计数、中断状态、iteration budget | 每一轮任务必须有干净的运行状态 |
 | 消息初始化 | `run_agent.py:9310-9365` | 复制历史、恢复 todo、追加当前 user message | 不直接修改调用方传进来的 history |
-| system prompt 缓存 | `run_agent.py:9367-9415` | 首轮构建 system prompt，续聊复用 DB 里的 prompt | 稳定 prompt 前缀有利于 Anthropic prompt cache |
+| system prompt 缓存 | `run_agent.py:9367-9415` | 首轮构建 system prompt，续聊复用 DB 里的 prompt | 稳定 prompt 前缀有利于 prompt cache |
 | 会话开始 hook | `run_agent.py:9385-9398` | 触发 `on_session_start` | 插件可以初始化 session 级状态 |
 | 上下文预压缩 | `run_agent.py:9418-9470` | 进主循环前先估算 token，太长就压缩 | 避免等 API 报错后再补救 |
 | LLM 前 hook | `run_agent.py:9477-9511` | 触发 `pre_llm_call`，收集插件上下文 | memory/plugin context 注入 user message，不改 system prompt |
@@ -1040,86 +699,326 @@ def sanitize_context(text: str) -> str:
 | 构建 API 消息 | `run_agent.py:9640-9820` | 注入 memory context、system prompt、prefill，清理消息格式 | API 请求消息和内部历史分离，避免污染持久化 |
 | API 请求 hook | `run_agent.py:9924-9942` | 触发 `pre_api_request` | 适合审计、指标、限流 |
 | 调用 LLM | `run_agent.py:9950-10020` | 优先 streaming，失败时降级 | streaming 不只是 UI，也用于健康检查和中断响应 |
-| 响应校验与重试 | `run_agent.py:10060-11550` | 处理 invalid response、length、429、401、413、context overflow、fallback | 这是生产 Agent 最复杂也最值得学的可靠性层 |
+| 响应校验与重试 | `run_agent.py:10060-11550` | 处理 invalid response、length、429、401、413、context overflow、fallback | 生产 Agent 最复杂也最值得学的可靠性层 |
 | API 后 hook | `run_agent.py:11615-11635` | 触发 `post_api_request` | 记录耗时、usage、finish_reason、工具数量 |
 | 工具调用分支 | `run_agent.py:11720-12070` | 校验工具名、JSON 参数、去重、执行工具 | 不直接相信模型生成的 tool call |
 | 最终回答分支 | `run_agent.py:12080-12440` | 无工具调用时得到 final response，并处理空响应恢复 | Agent 不是拿到文本就结束，还要处理模型沉默、reasoning-only 等异常 |
 | 结束与持久化 | `run_agent.py:12480-12680` | 保存 trajectory/session、统计退出原因、触发 hook、同步 memory | 每次运行都可审计、可复盘、可恢复 |
 
-#### `run_conversation()` 和普通后端请求的区别
+### 第三课：生产脏情况的函数级处理
 
-普通后端请求一般是：
+这一课是 `run_agent.py` 最有生产价值的部分。Demo 级 Agent 通常只实现“模型返回工具调用 -> 执行工具 -> 再问模型”，但生产级 Agent 的难点是：模型不稳定、网络不稳定、工具有副作用、上下文会爆、用户会中断、状态要可恢复。
+
+下面用统一的函数级专题卡片来学习。
+
+#### 函数级专题卡片 1：输入输出边界防御
+
+| 项 | 内容 |
+|---|---|
+| 问题场景 | 用户输入、历史消息、stdout/stderr 都来自 Agent 外部世界，可能包含非法字符、泄漏上下文或断开的输出管道 |
+| 触发位置 | `run_conversation()` 刚开始，进入主循环之前 |
+| 关键函数 | `_install_safe_stdio()`、`_sanitize_surrogates()`、`_sanitize_messages_surrogates()`、`sanitize_context()` |
+| 源码锚点 | `run_agent.py:206`、`run_agent.py:390`、`run_agent.py:438`、`agent/memory_manager.py:58` |
+
+处理流程：
 
 ```text
-request -> service -> db/api -> response
+进入 run_conversation
+  -> _install_safe_stdio()
+      -> 包装 sys.stdout / sys.stderr
+      -> print/write/flush 失败时不让 Agent 崩溃
+  -> _sanitize_surrogates(user_message)
+      -> 替换非法 Unicode surrogate 为 U+FFFD
+  -> sanitize_context(user_message)
+      -> 删除泄漏的 <memory-context>...</memory-context>
 ```
 
-Hermes 的 Agent 请求是：
+为什么这样设计：
+
+- Agent 可能运行在 Docker、systemd、daemon、TUI、Gateway 或子线程里，stdout/stderr 断开时，普通 `print()` 也可能抛异常。
+- 用户从 Word、网页、企业 IM 复制内容时，可能带入非法 Unicode surrogate，导致 `json.dumps()` 或 SDK 请求失败。
+- Memory context 是临时注入给模型看的，不应该被当成下一轮真实用户输入。
+
+业务迁移建议：
+
+- 所有进入 Agent 的文本都做统一清洗。
+- 临时注入给模型的上下文必须有边界标记，并在持久化或恢复历史前清理。
+- 日志输出失败不应该让主任务失败；日志是辅助能力，不是主业务链路。
+
+#### 函数级专题卡片 2：工具白名单和工具名幻觉修复
+
+| 项 | 内容 |
+|---|---|
+| 问题场景 | 模型可能调用不存在的工具，或者把工具名拼错 |
+| 触发位置 | 模型返回 `assistant_message.tool_calls` 后、工具执行前 |
+| 关键函数/属性 | `get_tool_definitions()`、`self.valid_tool_names`、`_repair_tool_call()` |
+| 源码锚点 | `run_agent.py:1469-1498`、`run_agent.py:11720-11780` |
+
+处理流程：
 
 ```text
-request
-  -> 构建上下文
-  -> LLM 决策
-  -> 工具调用
-  -> 工具结果进入上下文
-  -> LLM 再决策
-  -> 可能继续工具调用
-  -> 最终回答
+__init__
+  -> get_tool_definitions(...)
+  -> self.tools = 给模型看的工具 schema
+  -> self.valid_tool_names = 运行时允许执行的工具名集合
+
+run_conversation 收到 tool_calls
+  -> 检查 tc.function.name 是否在 valid_tool_names
+  -> 不在：尝试 _repair_tool_call()
+  -> 仍不在：追加 role=tool 的错误结果
+  -> continue，让模型下一轮自我纠正
 ```
 
-区别在于：普通后端的控制流主要由代码决定，Agent 的控制流有一部分交给模型决定。也因此必须多出这些工程保护：
+为什么这样设计：
 
-- `max_iterations` / `iteration_budget`：防无限循环
-- `valid_tool_names`：防模型幻觉工具
-- JSON 参数校验：防模型生成坏参数
-- `pre_tool_call` hook：防危险工具误调用
-- context compression：防上下文爆掉
-- retry / fallback：防 provider 不稳定
-- callback：让用户知道长任务还活着
-- session persistence：方便恢复和审计
+- Function calling schema 只能“提示模型有哪些工具”，不能保证模型一定不幻觉。
+- 工具名白名单是运行时安全边界：模型生成了调用意图，不等于系统允许执行。
+- 把错误作为 tool result 反馈给模型，比直接终止更有用，因为模型有机会自修复。
 
-#### 值得重点学习的特殊处理
+业务迁移建议：
 
-1. API 消息和内部历史分离。
+- 工具系统至少要分成 `tool_schemas` 和 `allowed_tool_names` 两层。
+- 不要把模型输出的工具名直接映射到业务函数。
+- 对客服、订单、退款、数据库写入类工具，白名单必须结合用户权限和租户边界。
 
-`messages` 是内部真实历史；`api_messages` 是发给模型的临时副本。Memory context、plugin context、prefill 都注入 `api_messages`，不会污染 `messages`。这个设计非常重要，避免“临时上下文被永久写入会话历史”。
+#### 函数级专题卡片 3：JSON 参数校验和截断保护
 
-2. `pre_llm_call` 只注入 user message，不改 system prompt。
+| 项 | 内容 |
+|---|---|
+| 问题场景 | 模型生成的工具参数可能不是合法 JSON，或者被 max tokens 截断 |
+| 触发位置 | 工具名校验通过后、工具执行前 |
+| 关键变量/函数 | `invalid_json_args`、`json.loads()`、`_invalid_json_retries` |
+| 源码锚点 | `run_agent.py:11780-11950` |
 
-Hermes 明确注释：system prompt 是 Hermes 的 territory，插件贡献上下文应该进 user message。这样能保持 system prompt 稳定，利于 prompt cache。
+处理流程：
 
-3. 工具调用前有多层防线。
+```text
+遍历 tool_calls
+  -> arguments 是 dict/list：json.dumps() 标准化
+  -> arguments 为空：转成 "{}"
+  -> arguments 不是字符串：转成字符串
+  -> json.loads(arguments)
+      -> 成功：继续
+      -> 失败：记录 invalid_json_args
+  -> 如果参数不像完整 JSON 结尾：判定为截断，拒绝执行
+  -> 非截断坏 JSON：重试或注入 tool error 让模型修复
+```
 
-模型返回工具调用后，不会马上执行，而是先：
+为什么这样设计：
 
-- 修复可能的工具名
-- 检查是否在 `valid_tool_names`
-- 检查参数是否是合法 JSON
-- 检查是否截断
-- 去重 / 限制 delegate_task
-- 执行前再走 `pre_tool_call` hook
+- 坏 JSON 直接进入工具执行，会把错误从“模型输出错误”升级成“业务副作用错误”。
+- 截断参数尤其危险，比如文件写入、shell 命令、API 调用参数只生成了一半。
+- 用 tool error 反馈给模型，可以保持 role alternation 正确，也能让模型自己修参数。
 
-这是业务 Agent 工具层最值得迁移的设计之一。
+业务迁移建议：
 
-4. 空响应不是简单失败。
+- 不要只依赖 function calling schema，运行时仍要做 JSON parse 和 schema validate。
+- 有副作用工具还要做业务字段校验：必填、枚举、金额范围、租户 ID、权限、危险参数。
+- 截断的工具调用宁愿失败，也不能猜着执行。
 
-Hermes 对空响应有很多恢复策略：
+#### 函数级专题卡片 4：`pre_tool_call` Hook 和 `_invoke_tool()`
 
-- 已经流式输出过内容，就用已输出内容恢复
-- 上一轮 content + housekeeping tool，就用上一轮内容作为最终回答
-- 工具后空响应，就追加 nudge 让模型继续
-- reasoning-only，就 prefill 后继续
-- 多次空响应后尝试 fallback
+| 项 | 内容 |
+|---|---|
+| 问题场景 | 工具名和参数都合法，但业务安全策略可能不允许执行 |
+| 触发位置 | `_invoke_tool()` 开头，真正 dispatch 工具之前 |
+| 关键函数 | `_invoke_tool()`、`get_pre_tool_call_block_message()`、`invoke_hook("pre_tool_call")` |
+| 源码锚点 | `run_agent.py:8230-8310`、`hermes_cli/plugins.py:1071`、`model_tools.py:494` |
 
-这体现了一个生产 Agent 的现实：模型不是稳定函数，主循环要能“扶一把”。
+处理流程：
 
-5. retry / fallback / compression 不是外围逻辑，而是主循环的一部分。
+```text
+_invoke_tool(function_name, function_args)
+  -> get_pre_tool_call_block_message(...)
+      -> invoke_hook("pre_tool_call", tool_name, args, task_id, session_id, tool_call_id)
+      -> 插件可返回 {"action": "block", "message": "..."}
+  -> 如果 block：返回 {"error": block_message}
+  -> 如果放行：处理 agent-level tools 或交给 handle_function_call()
+```
 
-因为 Agent 任务可能持续多轮，中间任何一次 API 调用失败都不能简单抛异常。Hermes 把错误分类、凭证刷新、上下文压缩、fallback 切换都放进循环内处理。
+为什么这样设计：
 
-#### 可以迁移到自己项目的最小主循环
+- 工具白名单只能说明“这个工具存在”，不能说明“这次调用安全”。
+- Hook 让安全策略、审批、限流、审计可以独立于工具实现扩展。
+- block 结果作为工具错误返回给模型，模型可以基于被拒原因继续规划。
 
-业务项目早期不需要复制 Hermes 的复杂度，可以先实现这个最小形态：
+业务迁移建议：
+
+- 所有有副作用工具都要走 `pre_tool_call`：shell、代码执行、文件写入、发消息、退款、修改数据库、调用外部业务系统。
+- 安全策略不要散落在每个工具里，应该有统一入口。
+- 审批型工具可以在 hook 里返回 pending/blocked 状态，保持主循环可解释。
+
+#### 函数级专题卡片 5：会话持久化和防重复写入
+
+| 项 | 内容 |
+|---|---|
+| 问题场景 | Agent 长任务可能中断、失败、partial、fallback、压缩，不能只在成功时保存 |
+| 触发位置 | 多个 early return、错误路径、正常结束路径 |
+| 关键函数 | `_persist_session()`、`_save_session_log()`、`_flush_messages_to_session_db()`、`_apply_persist_user_message_override()` |
+| 源码锚点 | `run_agent.py:3345`、`run_agent.py:3363`、`run_agent.py:3373`、`run_agent.py:3904` |
+
+处理流程：
+
+```text
+_persist_session(messages)
+  -> _apply_persist_user_message_override()
+      -> 把 API-only 用户消息替换成适合入库的干净版本
+  -> _save_session_log()
+      -> 写完整 JSON session log，便于排查和恢复
+  -> _flush_messages_to_session_db()
+      -> 写 SQLite SessionDB
+      -> 使用 _last_flushed_db_idx 避免重复写入
+```
+
+为什么这样设计：
+
+- Agent 不一定“成功才有价值”；失败轨迹、工具结果、异常退出原因同样是复盘和改进依据。
+- JSON log 保存 raw session，适合排查；SQLite 保存结构化消息，适合搜索、resume、insights、成本统计。
+- `_persist_session()` 会被多个路径调用，必须防重复写入。
+
+业务迁移建议：
+
+- 至少保存 `messages`、`tool_calls`、`run_state`、`usage/cost`、`exit_reason`。
+- 保存策略要覆盖成功、失败、中断、partial，而不是只覆盖 happy path。
+- 日志存储和业务主库分层，避免 Agent 上下文污染业务数据。
+
+#### 函数级专题卡片 6：上下文压缩和 preflight compression
+
+| 项 | 内容 |
+|---|---|
+| 问题场景 | 会话历史、工具结果、工具 schema 叠加后超过模型上下文窗口 |
+| 触发位置 | 进入主循环前、API 报 context/payload too large 后、工具结果追加后 |
+| 关键函数 | `_compress_context()`、`estimate_request_tokens_rough()`、`context_compressor.should_compress()` |
+| 源码锚点 | `run_agent.py:8074`、`run_agent.py:9418-9470`、`run_agent.py:11100-11350`、`agent/context_compressor.py` |
+
+处理流程：
+
+```text
+主循环前
+  -> 粗估 messages + system_prompt + tools token
+  -> 超过阈值：_compress_context()
+
+API 报 context overflow / 413
+  -> classify_api_error()
+  -> 调整 context_length 或 max output tokens
+  -> _compress_context()
+  -> 重新进入 API 调用
+
+工具执行后
+  -> 根据真实 prompt tokens 或粗估 token 判断 should_compress()
+  -> 必要时压缩后继续下一轮
+```
+
+为什么这样设计：
+
+- Agent 的上下文增长不是线性的；工具 schema 和工具结果会快速撑爆窗口。
+- 等 API 报错后再处理成本更高，preflight compression 可以提前避险。
+- 压缩会改变 session 形态，所以要配合持久化和 system prompt 缓存失效处理。
+
+业务迁移建议：
+
+- 早期项目可以先做简单摘要压缩，但必须预留 `ContextManager`。
+- 工具结果尤其要做预算控制，大结果应存外部文件或对象存储，给模型摘要/引用。
+- 压缩后要记录“压缩发生过什么”，否则复盘时会看不懂上下文变化。
+
+#### 函数级专题卡片 7：API 稳定性、streaming、retry、fallback、credential recovery
+
+| 项 | 内容 |
+|---|---|
+| 问题场景 | LLM provider 可能限流、断流、返回 malformed response、认证过期、上游超时 |
+| 触发位置 | 每次 API 调用前后和异常处理分支 |
+| 关键函数 | `_interruptible_streaming_api_call()`、`_try_activate_fallback()`、`_recover_with_credential_pool()`、`_cleanup_dead_connections()` |
+| 源码锚点 | `run_agent.py:5150`、`run_agent.py:5641`、`run_agent.py:5992`、`run_agent.py:6834`、`run_agent.py:10060-11550` |
+
+处理流程：
+
+```text
+API 调用前
+  -> 清理死连接
+  -> 构建 api_kwargs
+  -> pre_api_request hook
+
+API 调用中
+  -> 优先 streaming
+  -> streaming 即使没有 UI 消费者，也用于健康检查和超时检测
+
+API 失败
+  -> validate response / classify error
+  -> 认证错误：尝试刷新凭证
+  -> rate limit：credential pool / fallback / Retry-After backoff
+  -> context/payload：压缩或降低输出上限
+  -> provider 异常：try fallback
+```
+
+为什么这样设计：
+
+- Agent 主循环里任何一次 API 调用失败，都可能发生在工具执行中间，不能简单抛异常丢掉任务。
+- streaming 不只是“打字机效果”，也是长连接健康检查和中断响应机制。
+- fallback 应该是 Runtime 策略，不是 catch 里临时换个模型名。
+
+业务迁移建议：
+
+- LLM 调用层要有错误分类，不要把所有异常都当成 “retry 一下”。
+- 至少区分：认证、限流、余额、上下文过长、上游超时、响应结构错误。
+- 生产业务最好配置 fallback model/provider，并记录每次切换原因。
+
+#### 函数级专题卡片 8：人工控制：`interrupt()`、`steer()`、`_drain_pending_steer()`
+
+| 项 | 内容 |
+|---|---|
+| 问题场景 | Agent 任务很长，用户可能想停止、改方向、追加指导 |
+| 触发位置 | Gateway/CLI/TUI 用户操作，主循环和工具执行过程中轮询 |
+| 关键函数 | `interrupt()`、`clear_interrupt()`、`steer()`、`_drain_pending_steer()` |
+| 源码锚点 | `run_agent.py:3970`、`run_agent.py:4038`、`run_agent.py:4071`、`run_agent.py:4107` |
+
+处理流程：
+
+```text
+interrupt()
+  -> 设置 _interrupt_requested
+  -> 主循环、API 等待、retry sleep、工具执行等待中检测
+  -> 尽量保存 session 后退出
+
+steer(text)
+  -> 不打断当前工具或 API
+  -> 把用户追加指导放入 _pending_steer
+  -> _drain_pending_steer() 在合适时机注入最近的 tool result
+  -> 下一轮模型能看到这段指导
+```
+
+为什么这样设计：
+
+- `interrupt` 是硬停止，适合用户取消任务。
+- `steer` 是软介入，适合用户说“继续，但换个方向”。
+- 把 steer 注入 tool result，而不是随便插入 user message，是为了维护消息角色顺序，避免 provider 拒绝请求。
+
+业务迁移建议：
+
+- 长任务 Agent 必须支持中断，否则用户体验很差，也容易浪费模型成本。
+- “追加指导”和“停止任务”应该分成两个能力，不要混在一起。
+- 所有 sleep/backoff/工具等待都要可中断，不能只在主循环顶部检查。
+
+### 第四课：可迁移到业务项目的 Agent Runner 模板
+
+不建议直接照搬 `run_agent.py` 这个大文件。更适合把它拆成业务项目可维护的模块。
+
+#### 推荐模块拆分
+
+```text
+agent_runner.py        # 主生命周期：run_task / run_conversation
+action_loop.py         # LLM -> tool -> result -> LLM 的循环控制
+llm_client.py          # provider adapter、api_kwargs、streaming、retry
+context_manager.py     # system prompt、history、memory、compression
+tool_registry.py       # tool schema、allowed names、tool metadata
+tool_executor.py       # JSON 校验、pre_tool_call、dispatch、结果包装
+session_store.py       # messages、tool_calls、usage、exit_reason 持久化
+recovery_policy.py     # error classify、fallback、credential recovery
+lifecycle_hooks.py     # before/after llm/tool/run hooks
+callbacks.py           # status、stream、tool progress、clarify 等 UI 事件
+safety_policy.py       # 权限、审批、危险操作拦截
+```
+
+#### 最小主循环模板
 
 ```python
 def run_agent(user_message, history):
@@ -1129,85 +1028,64 @@ def run_agent(user_message, history):
         callbacks.on_step(step)
 
         api_messages = context_manager.build(messages)
-        response = llm.call(api_messages, tools=tool_registry.schemas())
+        response = llm_client.call(api_messages, tools=tool_registry.schemas())
         assistant = parse_response(response)
 
         if assistant.tool_calls:
             messages.append(assistant.to_message())
 
             for call in assistant.tool_calls:
-                security.pre_tool_call(call)
-                result = tool_executor.execute(call)
+                tool_registry.assert_allowed(call.name)
+                args = tool_executor.validate_args(call)
+                safety_policy.pre_tool_call(call.name, args)
+                result = tool_executor.execute(call.name, args)
                 messages.append(result.to_tool_message())
 
+            session_store.save_checkpoint(messages)
             continue
 
         messages.append(assistant.to_message())
-        return {
-            "final_response": assistant.content,
-            "messages": messages,
-            "completed": True,
-        }
+        session_store.save_final(messages, assistant.content)
+        return assistant.content
 
-    return summarize_or_fail(messages)
+    return summarise_or_fail(messages)
 ```
 
-然后逐步补齐：
+#### 迁移优先级
 
-- 第一阶段：工具白名单 + JSON 参数校验
-- 第二阶段：callback 事件
-- 第三阶段：pre/post hook
-- 第四阶段：memory context 注入
-- 第五阶段：retry / fallback / compression
+| 优先级 | 能力 | 为什么优先 |
+|---|---|---|
+| P0 | 工具白名单、JSON 参数校验、最大轮次 | 防止模型乱调工具和无限循环，是安全底线 |
+| P0 | session persistence | 长任务失败也能复盘，避免问题不可追踪 |
+| P1 | callback / status / stream | 用户能看到 Agent 在做什么，体验提升明显 |
+| P1 | pre_tool_call hook | 高危工具、业务写操作必须可拦截 |
+| P1 | retry / fallback | provider 不稳定时系统还能完成任务 |
+| P2 | context compression | 对长会话、知识库、数据分析 Agent 很关键 |
+| P2 | interrupt / steer | 提升长任务可控性，适合复杂业务 Agent |
 
-这样迁移不会一上来就被 Hermes 的完整复杂度压垮。
+### 本节复盘 checklist
 
-4. 工具和工具名在初始化时固定下来。
+学完 `run_agent.py`，至少应该能回答这些问题：
 
-`self.tools` 是给模型看的 function schema；`self.valid_tool_names` 是运行时校验模型输出用的白名单。后面模型如果幻觉出不存在的工具名，就能被拦截和纠正。
+- `AIAgent.__init__()` 装配了哪些能力？哪些是模型相关，哪些是工具相关，哪些是会话和可靠性相关？
+- `run_conversation()` 的主循环为什么不是“一次 LLM 调用”，而是 LLM 和工具的多轮闭环？
+- `messages` 和 `api_messages` 为什么要分离？哪些上下文只应该 API-call-time 注入？
+- `valid_tool_names` 如何防止模型幻觉工具？为什么工具 schema 不等于执行权限？
+- Hermes 如何处理坏 JSON、截断 tool arguments、空响应、reasoning-only 响应？
+- `pre_tool_call` hook 和 callback 有什么区别？为什么安全策略应该放在 hook 而不是 UI callback？
+- `_persist_session()` 为什么要在失败、中断、partial 路径也调用？
+- 上下文压缩为什么要有 preflight，而不是等 API 报错？
+- streaming 在 Hermes 里除了展示，还有什么稳定性价值？
+- `interrupt()` 和 `steer()` 分别解决什么人机协作问题？
 
-业务迁移时，工具层至少要有：
-
-- tool schema
-- tool registry
-- allowed tool names
-- dispatcher
-- error result format
-
-5. Memory 是可选但一等公民。
-
-初始化里同时处理两种记忆：
-
-- built-in memory：`MemoryStore`，类似 `MEMORY.md` / `USER.md`
-- external memory provider：通过 `MemoryManager` 和 `plugins/memory`
-
-并且 memory provider 可以把自己的 tool schema 注入 `self.tools`。这说明 Hermes 不是把记忆当成普通数据库查询，而是让记忆既可以自动注入上下文，也可以作为工具被 Agent 主动调用。
-
-6. Context compression 是运行时基础设施。
-
-初始化时就创建 `context_compressor` 或加载 plugin context engine，并检查模型上下文窗口是否足够。这样 `run_conversation()` 里遇到上下文变大时，能直接调用 `_compress_context()`。
-
-对业务项目来说，早期也许可以先不用复杂压缩，但至少要预留 `ContextManager`，否则对话一长就会被模型上下文限制卡死。
-
-7. Fallback 不是异常时临时拼出来的。
-
-`_fallback_chain` 在初始化时就准备好，`_primary_runtime` 也在最后保存快照。这样当一轮任务中切到 fallback 后，下一轮还能恢复 primary runtime。
-
-这是非常值得学的可靠性设计：fallback 应该是运行时策略的一部分，不是 catch 里临时换个模型名。
-
-#### `chat()` 和 `reset_session_state()`
-
-`chat()` 是一个很薄的便捷方法：
+这一节的核心迁移结论：
 
 ```text
-chat(message)
-  -> run_conversation(message)
-  -> return result["final_response"]
+业务 Agent 的主能力不是“会调用 LLM”，
+而是“能在受控边界内让 LLM 反复决策、调用工具、吸收结果，
+同时处理模型、工具、网络、上下文、用户中断和持久化的真实生产问题”。
 ```
 
-这说明真正的能力都在 `run_conversation()`，外部如果只想简单聊天可以用 `chat()`，但 CLI/Gateway/API 这类复杂入口通常需要完整结果。
-
-`reset_session_state()` 用于 `/new`、resume、branch 等场景，统一重置 token、cost、turn counter、context compressor 状态。这个设计值得借鉴：不要在多个入口里散落“重置会话状态”的代码，应该封装成一个明确方法。
 
 ## 3. Memory 记忆系统
 
